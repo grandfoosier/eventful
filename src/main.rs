@@ -1,11 +1,15 @@
 use anyhow::Result;
+use aws_sdk_sqs::Client as SqsClient;
 use axum::serve;
 use serde::Deserialize;
+use serde_json;
 use std::{fs, sync::Arc};
 use tokio::{net::TcpListener, signal, sync::{mpsc, watch}};
+use tokio_util::sync::CancellationToken;
 
 use eventful::http::{handlers::HttpState, routes::build_router};
-use eventful::service::{dispatch_loop, IngestService, sweeper::Sweeper};
+use eventful::service::{dispatch_loop, IngestResult, IngestService, sweeper::Sweeper};
+use eventful::sqs::{run_consumer, SqsConsumerConfig};
 use eventful::store::MemoryStore;
 use eventful::telemetry::{logging::init_tracing, Telemetry};
 
@@ -56,24 +60,13 @@ async fn main() -> Result<()> {
     );
     let (tx, rx) = mpsc::channel::<String>(config.queue_capacity);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let ingest_service = IngestService::new(store.clone(), tx, shutdown_tx.clone(), telemetry.clone());
-    let sweeper = Sweeper::new(
-        store.clone(),
-        ingest_service.clone(),
-        config.sweeper_interval_ms,
-    );
-    let app_state = HttpState {
-        ingest: ingest_service.clone(),
-        store: ingest_service.store.clone(),
-        telemetry: telemetry.clone(),
-    };
-    let router = build_router(Arc::new(app_state));
-    let listener = TcpListener::bind(&config.address).await?;
 
+    // Dispatch loop setup
     tracing::info!(%config.address, "starting background processing");
     tokio::spawn({
         let store = store.clone();
         let shutdown_rx = shutdown_rx.clone();
+        let telemetry = telemetry.clone();
         async move { 
             dispatch_loop(
                 store, 
@@ -81,25 +74,75 @@ async fn main() -> Result<()> {
                 config.worker_concurrency, 
                 config.shutdown_timeout_ms, 
                 shutdown_rx,
-                telemetry.clone(),
+                telemetry,
             ).await
         }
     });
+
+    // Sweeper setup
+    let ingest_service = IngestService::new(store.clone(), tx, shutdown_tx.clone(), telemetry.clone());
+    let sweeper = Sweeper::new(
+        store.clone(),
+        ingest_service.clone(),
+        config.sweeper_interval_ms,
+    );
+
     tracing::info!(%config.address, "starting queue sweeper");
     tokio::spawn({
         let shutdown_rx = shutdown_rx.clone();
         async move { sweeper.run(shutdown_rx).await; }
     });
+
+    // SQS consumer setup — only started when SQS_QUEUE_URL is set
+    let sqs_shutdown = CancellationToken::new();
+    if std::env::var("SQS_QUEUE_URL").is_ok() {
+        let sqs_config = aws_config::load_from_env().await;
+        let sqs_client = SqsClient::new(&sqs_config);
+        let consumer_cfg = SqsConsumerConfig::from_env();
+        let ingest_clone = ingest_service.clone();
+        let shutdown_clone = sqs_shutdown.clone();
+
+        tracing::info!(%config.address, "starting SQS consumer");
+        tokio::spawn(async move {
+            run_consumer(sqs_client, consumer_cfg, ingest_clone, shutdown_clone, |ingest, msg| async move {
+                let event = serde_json::from_str::<eventful::domain::Event>(&msg)
+                    .map_err(|e| anyhow::anyhow!("failed to parse SQS message as Event: {}", e))?;
+                let (_, ingest_result) = ingest.ingest(event).await;
+                match ingest_result {
+                    IngestResult::Ok(_) => Ok(()),
+                    IngestResult::StoreError(e) | IngestResult::QueueError(e) => Err(anyhow::anyhow!(e)),
+                    IngestResult::QueueFull => Err(anyhow::anyhow!("queue is full")),
+                }
+            })
+            .await;
+        });
+    } else {
+        tracing::info!("SQS_QUEUE_URL not set, skipping SQS consumer");
+    }
+
     // axum bind and serve
-    tracing::info!(%config.address, "starting http server");
+    let app_state = HttpState {
+        ingest: ingest_service.clone(),
+        store: ingest_service.store.clone(),
+        telemetry: telemetry.clone(),
+    };
+    let router = build_router(Arc::new(app_state));
+    let listener = TcpListener::bind(&config.address).await?;
     let mut shutdown_rx_server = shutdown_rx.clone();
+
+    tracing::info!(%config.address, "starting http server");
     serve(listener, router)
         .with_graceful_shutdown(async move {
             tokio::select! {
-                _ = ctrl_c_signal() => { let _ = shutdown_tx.send(true); },
+                _ = ctrl_c_signal() => {
+                    let _ = shutdown_tx.send(true);
+                    sqs_shutdown.cancel();
+                },
                 _ = async { while !*shutdown_rx_server.borrow() {
-                    if shutdown_rx_server.changed().await.is_err() { break; } // sender dropped 
-                }} => {}
+                    if shutdown_rx_server.changed().await.is_err() { break; } // sender dropped
+                }} => {
+                    sqs_shutdown.cancel();
+                }
             }
         })
     .await?;

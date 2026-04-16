@@ -1,0 +1,99 @@
+# .github/workflows/deploy.yml
+#
+# On every push to main:
+#   1. Build the Rust binary
+#   2. Build the Docker image
+#   3. Push it to ECR
+#   4. Force a new ECS deployment (rolls out the new image)
+#
+# Required GitHub secrets (Settings → Secrets → Actions):
+#   AWS_ACCESS_KEY_ID       — from your deploy IAM user
+#   AWS_SECRET_ACCESS_KEY   — from your deploy IAM user
+#   AWS_ACCOUNT_ID          — your 12-digit AWS account number
+#   AWS_REGION              — e.g. us-east-1
+
+name: Build and Deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch: # allow manual deploys from the GitHub UI
+
+env:
+  ECR_REPOSITORY: eventful
+  ECS_CLUSTER: EventfulStack-EventfulCluster   # adjust to match CDK output
+  ECS_SERVICE: EventfulStack-EventfulService   # adjust to match CDK output
+  AWS_REGION: ${{ secrets.AWS_REGION }}
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write  # needed for OIDC auth (optional but recommended over long-lived keys)
+      contents: read
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # ── Rust cache (makes subsequent builds ~10x faster) ──────────────────
+      - name: Cache Rust dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+
+      # ── Build binary (catches compile errors before touching AWS) ─────────
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Run tests
+        run: cargo test
+
+      # ── AWS auth ──────────────────────────────────────────────────────────
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ secrets.AWS_REGION }}
+
+      # ── Docker build and push ─────────────────────────────────────────────
+      - name: Log in to ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build, tag, and push image to ECR
+        id: build-image
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          docker build -t $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG .
+          docker tag $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG \
+                     $ECR_REGISTRY/$ECR_REPOSITORY:latest
+          docker push $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG
+          docker push $ECR_REGISTRY/$ECR_REPOSITORY:latest
+          echo "image=$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG" >> $GITHUB_OUTPUT
+
+      # ── Deploy ────────────────────────────────────────────────────────────
+      - name: Force new ECS deployment
+        run: |
+          aws ecs update-service \
+            --cluster $ECS_CLUSTER \
+            --service $ECS_SERVICE \
+            --force-new-deployment \
+            --region $AWS_REGION
+
+      - name: Wait for deployment to stabilize
+        run: |
+          aws ecs wait services-stable \
+            --cluster $ECS_CLUSTER \
+            --services $ECS_SERVICE \
+            --region $AWS_REGION
