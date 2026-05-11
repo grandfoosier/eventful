@@ -114,6 +114,7 @@ impl MemoryStore {
     /// Claim for processing: move Received -> Processing and increment attempts atomically.
     pub async fn try_start_processing(&self, id: &str) -> StartResult {
         let mut map = self.inner.lock().await;
+        tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
         if let Some(rec) =  map.get_mut(id) {
             if rec.status == EventStatus::Completed {
                 StartResult::SkipAlreadyCompleted
